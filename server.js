@@ -4,7 +4,6 @@ const express = require('express');
 const cors = require('cors');
 const { randomUUID } = require('node:crypto');
 const { once } = require('node:events');
-
 const app = express();
 const PORT = process.env.PORT || 3000;
 const NIM_API_BASE = (process.env.NIM_API_BASE || 'https://integrate.api.nvidia.com/v1').replace(/\/+$/, '');
@@ -13,7 +12,6 @@ const PROXY_API_KEY = process.env.PROXY_API_KEY;
 const SHOW_PROMPT_PREVIEW = process.env.SHOW_PROMPT_PREVIEW !== 'false';
 const SHOW_REASONING = process.env.SHOW_REASONING !== 'false';
 const ENABLE_THINKING_MODE = process.env.ENABLE_THINKING_MODE !== 'false';
-
 const MODEL_MAPPING = {
   'gpt-3.5-turbo': 'stepfun-ai/step-5-preview',
   'gpt-5': 'z-ai/glm-5.3-flash',
@@ -34,7 +32,6 @@ const SANDBASE_MAPPING = {
 };
 const PREVIEW_START = '=== PROMPT PREVIEW ===\n';
 const PREVIEW_END = '\n=== END PROMPT PREVIEW ===\n\n';
-
 app.use(cors({
   origin: '*',
   methods: ['GET', 'POST', 'OPTIONS'],
@@ -53,7 +50,6 @@ function fail(res, status, message) {
     code: status
   }});
 }
-
 function requireKey(req, res, next) {
   if (!PROXY_API_KEY) return fail(res, 500, 'Set PROXY_API_KEY on the server');
   if (req.get('Authorization') !== `Bearer ${PROXY_API_KEY}`) {
@@ -61,7 +57,6 @@ function requireKey(req, res, next) {
   }
   next();
 }
-
 // Only remove complete, leading previews that this proxy added to assistant turns.
 function stripPreview(text) {
   if (typeof text !== 'string') return text;
@@ -90,7 +85,6 @@ function makePreview(messages) {
   const fence = '`'.repeat(longest + 1);
   return PREVIEW_START + fence + 'json\n' + json + '\n' + fence + PREVIEW_END;
 }
-
 app.get('/health', (req, res) => res.json({
   status: 'ok', service: 'NIM + SandBase proxy',
   prompt_preview: SHOW_PROMPT_PREVIEW, reasoning_display: SHOW_REASONING,
@@ -98,15 +92,15 @@ app.get('/health', (req, res) => res.json({
 }));
 app.get('/v1/models', requireKey, (req, res) => {
   const names = [
+    ...(SHOW_PROMPT_PREVIEW ? ['prompt'] : []),
     ...(process.env.NIM_API_KEY ? Object.keys(MODEL_MAPPING) : []),
     ...(process.env.SANDBASE_API_KEY ? Object.keys(SANDBASE_MAPPING) : [])
   ];
   res.json({ object: 'list', data: names.map(id => ({
     id, object: 'model', created: 0,
-    owned_by: Object.hasOwn(SANDBASE_MAPPING, id) ? 'sandbase' : 'nvidia-nim'
+    owned_by: id === 'prompt' ? 'proxy' : Object.hasOwn(SANDBASE_MAPPING, id) ? 'sandbase' : 'nvidia-nim'
   })) });
 });
-
 function selectProvider(model) {
   // Only these two exact aliases go to SandBase. All other IDs go to NIM.
   if (Object.hasOwn(SANDBASE_MAPPING, model)) return {
@@ -131,7 +125,6 @@ function requestBody(input, provider, messages) {
   }
   return body;
 }
-
 // Normalizes the existing reasoning display for both providers.
 function formatDelta(delta, state) {
   let out = '';
@@ -158,7 +151,6 @@ async function writeSSE(res, value) {
     finally { res.removeListener('close', close); }
   }
 }
-
 async function relayStream(upstream, res, model, preview) {
   res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
   res.setHeader('X-Accel-Buffering', 'no');
@@ -218,17 +210,46 @@ async function relayStream(upstream, res, model, preview) {
   }
   if (!res.destroyed) res.end();
 }
-
 app.post('/v1/chat/completions', requireKey, async (req, res) => {
   const input = req.body || {};
   if (typeof input.model !== 'string' || !input.model.trim() || !Array.isArray(input.messages)) {
     return fail(res, 400, 'model and messages are required');
   }
+  const messages = cleanMessages(input.messages);
+
+  // Local debug model: return the submitted prompt without calling a provider.
+  if (input.model === 'prompt') {
+    if (!SHOW_PROMPT_PREVIEW) return fail(res, 403, 'Prompt preview is disabled');
+    const content = makePreview(messages);
+    const id = 'chatcmpl-' + randomUUID();
+    const created = Math.floor(Date.now() / 1000);
+    const base = { id, created, model: 'prompt' };
+
+    if (input.stream === true) {
+      res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+      res.setHeader('X-Accel-Buffering', 'no');
+      const chunk = (delta, finish_reason = null) => ({
+        ...base, object: 'chat.completion.chunk',
+        choices: [{ index: 0, delta, finish_reason }]
+      });
+      await writeSSE(res, chunk({ role: 'assistant', content }));
+      await writeSSE(res, chunk({}, 'stop'));
+      await writeSSE(res, '[DONE]');
+      return res.end();
+    }
+
+    return res.json({
+      ...base, object: 'chat.completion',
+      choices: [{ index: 0, message: { role: 'assistant', content }, finish_reason: 'stop' }],
+      usage: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 }
+    });
+  }
+
+  // All actual AI models continue without a prompt preview.
   const provider = selectProvider(input.model);
   if (!provider.key) return fail(res, 500, `Set ${provider.keyName} on the server`);
-  const messages = cleanMessages(input.messages);
   const body = requestBody(input, provider, messages);
-  const preview = makePreview(body.messages);
+  const preview = '';
   const abort = new AbortController();
   const cancel = () => { if (!res.writableEnded) abort.abort(); };
   res.once('close', cancel);
@@ -282,7 +303,6 @@ app.use((err, req, res, next) => {
   if (res.headersSent) return next(err);
   return fail(res, err.status || 400, 'Invalid request body');
 });
-
 // Existing start command continues to work; exported app is usable by Vercel.
 if (require.main === module) app.listen(PORT, () => console.log(`Proxy running on port ${PORT}`));
 module.exports = app;
